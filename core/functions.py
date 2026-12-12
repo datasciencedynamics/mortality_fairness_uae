@@ -1519,6 +1519,15 @@ def plot_threshold_disparities(
     metrics=("FPR", "Predicted prevalence", "TPR"),
     ylabel="Difference (women minus men)",
     figsize=(15, 4),
+    title_fontsize=None,
+    label_fontsize=None,
+    tick_fontsize=None,
+    legend_fontsize=None,
+    selected_linestyle=":",
+    selected_linewidth=1.2,
+    parity_linestyle="--",
+    parity_linewidth=1.0,
+    parity_color="#888888",
     filename=None,
     image_dir="../images",
 ):
@@ -1531,7 +1540,8 @@ def plot_threshold_disparities(
     sweep : pandas.DataFrame
         Output of `threshold_disparity_sweep`.
     selected : dict of str -> float, optional
-        Selected threshold per model, drawn as a dotted vertical line.
+        Selected threshold per model, drawn as a vertical line in that
+        model's color.
     colors : dict of str -> str, optional
         Line color per model. Defaults to matplotlib's color cycle.
     metrics : sequence of str
@@ -1540,6 +1550,24 @@ def plot_threshold_disparities(
         Label for the y-axis of the first panel.
     figsize : tuple
         Figure size.
+    title_fontsize : float, optional
+        Font size for panel titles. Defaults to matplotlib's setting.
+    label_fontsize : float, optional
+        Font size for axis labels. Defaults to matplotlib's setting.
+    tick_fontsize : float, optional
+        Font size for tick labels. Defaults to matplotlib's setting.
+    legend_fontsize : float, optional
+        Font size for legend entries. Defaults to matplotlib's setting.
+    selected_linestyle : str
+        Line style for the selected-threshold lines.
+    selected_linewidth : float
+        Line width for the selected-threshold lines.
+    parity_linestyle : str
+        Line style for the horizontal line at zero difference.
+    parity_linewidth : float
+        Line width for the horizontal line at zero difference.
+    parity_color : str
+        Color for the horizontal line at zero difference.
     filename : str, optional
         Base filename without extension. If given, the figure is saved as
         PNG, SVG, TIFF, and PDF under `image_dir/{ext}_images/`.
@@ -1564,15 +1592,29 @@ def plot_threshold_disparities(
             ax.plot(d["threshold"], d[metric], color=colors[name], label=name)
             if name in selected:
                 ax.axvline(
-                    selected[name], color=colors[name], linestyle=":", linewidth=1.2
+                    selected[name],
+                    color=colors[name],
+                    linestyle=selected_linestyle,
+                    linewidth=selected_linewidth,
                 )
-        ax.axhline(0, color="#888888", linestyle="--", linewidth=1)  # parity
-        ax.set_title(f"({letter}) {metric} difference", loc="left", fontweight="bold")
-        ax.set_xlabel("Threshold")
+        ax.axhline(
+            0,
+            color=parity_color,
+            linestyle=parity_linestyle,
+            linewidth=parity_linewidth,
+        )
+        ax.set_title(
+            f"({letter}) {metric} difference",
+            loc="left",
+            fontweight="bold",
+            fontsize=title_fontsize,
+        )
+        ax.set_xlabel("Threshold", fontsize=label_fontsize)
+        ax.tick_params(axis="both", labelsize=tick_fontsize)
         ax.grid(alpha=0.3)
 
-    axes[0].set_ylabel(ylabel)
-    axes[0].legend(loc="lower right", frameon=False)
+    axes[0].set_ylabel(ylabel, fontsize=label_fontsize)
+    axes[0].legend(loc="lower right", frameon=False, fontsize=legend_fontsize)
     fig.tight_layout()
 
     if filename:

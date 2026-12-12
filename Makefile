@@ -426,6 +426,25 @@ did_stability:
 			2>&1 | tee models/eval/$$outcome/did_stability.txt; \
 	done
 
+THR_LIST ?= 0.06 0.08 0.09 0.10 0.15
+THR_BOOTS ?= 5001
+
+## Bootstrap fairness audit at common thresholds for both models
+.PHONY: threshold_audit
+threshold_audit:
+	@for outcome in $(OUTCOMES); do \
+		mkdir -p models/eval/$$outcome; \
+		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/threshold_audit.py \
+			--features-path ./data/processed/X.parquet \
+			--labels-path ./data/processed/y.parquet \
+			--outcome $$outcome \
+			--metric-name "$(DID_METRIC)" \
+			$(foreach t,$(THR_LIST),--thresholds $(t)) \
+			--num-bootstraps $(THR_BOOTS) \
+			--out models/eval/$$outcome/threshold_audit.csv \
+			2>&1 | tee models/eval/$$outcome/threshold_audit.txt; \
+	done
+	
 ################################################################################
 ################################# Production ###################################
 ############################### Model Predict ##################################
