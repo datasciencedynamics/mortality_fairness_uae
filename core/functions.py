@@ -5,11 +5,11 @@
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from tqdm import tqdm
 import mlflow
 from mlflow.tracking import MlflowClient
 import pickle
 import os
+from pathlib import Path
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder
@@ -22,17 +22,12 @@ from sklearn.metrics import (
     roc_curve,
     confusion_matrix,
     ConfusionMatrixDisplay,
-    precision_score,
-    recall_score,
     roc_auc_score,
     brier_score_loss,
-    precision_score,
-    average_precision_score,
     precision_recall_curve,
 )
 
 from sklearn.calibration import calibration_curve
-from tqdm import tqdm
 
 from core.constants import (
     mlflow_artifacts_data,
@@ -40,71 +35,9 @@ from core.constants import (
     databricks_username,
 )
 
-
 ################################################################################
 ############################## Preprocessing ###################################
-#                                                                              #
-# ########################## Cleaning DataFrames ###############################
 ################################################################################
-
-
-def clean_dataframe(df, cols_with_thousand_separators=None):
-    """
-    Cleans a pandas DataFrame by replacing specific values with NaN, optionally
-    removing thousand separators, and converting columns to numeric types.
-
-    Parameters
-    ----------
-    df : pandas.DataFrame
-        The DataFrame to be cleaned.
-
-    cols_with_thousand_separators : list of str, optional
-        A list of column names that contain thousand separators and need to be
-        processed. If None, this step is skipped.
-
-    Returns
-    -------
-    pandas.DataFrame
-        The cleaned DataFrame.
-    """
-
-    # Step 1: Replace None and blank values with NaN
-    replacements = {
-        None: np.nan,
-        "": np.nan,
-        "-{2,}": np.nan,
-        "\.{2,}": np.nan,
-    }
-
-    for col in tqdm(df.columns, desc="Replacing values in columns"):
-        for to_replace, value in replacements.items():
-            if to_replace is None:
-                df[col] = df[col].map(lambda x: value if x is to_replace else x)
-            else:
-                df[col] = df[col].replace(to_replace, value, regex=True)
-
-    # Step 2: Remove thousand separators and convert to numeric if specified
-    if cols_with_thousand_separators:
-        desc_text = "Processing columns with thousand separators"
-        for col in tqdm(cols_with_thousand_separators, desc=desc_text):
-            if col in df.columns:
-                if df[col].dtype == "object":
-                    df[col] = df[col].str.replace(",", "", regex=False)
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    # Step 3: Convert all other columns to numeric if possible
-    for col in tqdm(df.columns, desc="Converting columns to numeric"):
-        if (
-            not cols_with_thousand_separators
-            or col not in cols_with_thousand_separators
-        ):
-            try:
-                df[col] = pd.to_numeric(df[col])
-            except (ValueError, TypeError):
-                # If conversion fails, keep the column as is
-                pass
-
-    return df
 
 
 def clean_feature_selection_params(pipeline_steps, tuned_parameters):
@@ -185,197 +118,6 @@ def adjust_preprocessing_pipeline(
 
 
 ################################################################################
-# Compare 2 dataframes
-################################################################################
-
-
-# Function to compare two DataFrames
-def compare_dataframes(df1, df2):
-    if df1.shape != df2.shape:
-        print("DataFrames have different shapes:", df1.shape, df2.shape)
-        return
-
-    if list(df1.columns) != list(df2.columns):
-        print("DataFrames have different columns")
-        print("df1 columns:", df1.columns)
-        print("df2 columns:", df2.columns)
-        return
-
-    if df1.dtypes.equals(df2.dtypes) == False:
-        print("DataFrames have different data types")
-        print("Differences:\n", df1.dtypes.compare(df2.dtypes))
-        return
-
-    if not df1.equals(df2):
-        print("DataFrames have different content")
-        diff = (df1 != df2).stack()
-        print(diff[diff].index.tolist())  # Show locations of differences
-        return
-
-    print("No differences found between the DataFrames!")
-
-
-################################################################################
-
-
-def extract_relevant_days_hcc_ccs_columns(df):
-    """
-    Extracts column names from the dataframe based on specific substring conditions.
-
-    Parameters:
-    -----------
-    df : pandas.DataFrame
-        The input dataframe.
-
-    Returns:
-    --------
-    list
-        A list of unique column names that match the filtering criteria.
-    """
-    # Create a list 'days_to' containing all column names in 'df' that
-    # include the substring "Daysto"
-    days_to = [col for col in df.columns if "Daysto" in col]
-
-    # Create a list 'hcc' containing all column names in 'df' that include
-    # the substring "HCC" but do not end with "_HCC"
-    hcc = [col for col in df.columns if "HCC" in col and not col.endswith("_HCC")]
-
-    # Create a list 'ccs' containing all column names in 'df' that include
-    # the substring "CCS" but do not end with "_CCS"
-    ccs = [col for col in df.columns if "CCS" in col and not col.endswith("_CCS")]
-
-    return np.unique(days_to + hcc + ccs).tolist()
-
-
-################################################################################
-################## Read in Train, Valid, Test Data W/ Outcomes #################
-################################################################################
-
-
-def load_variant_data(data_variants, data_path, outcomes_map, return_sets=None):
-    """
-    Load datasets for multiple data variants and organize them into dictionaries.
-
-    Parameters:
-    -----------
-    data_variants : dict
-        Dictionary mapping keys to data variant names.
-    data_path : str
-        Path to the directory containing the parquet files.
-    outcomes_map : dict
-        Dictionary mapping outcome names to their respective variant keys.
-    return_sets : list, optional
-        List of dataset names to return (e.g., ["X_train", "X_test", "y_test",
-        "outcomes"]). If None, returns all datasets.
-
-    Returns:
-    --------
-    tuple
-        Selected datasets based on `return_sets` parameter.
-    """
-
-    # Initialize empty dictionaries
-    X_train_data, X_valid_data, X_test_data = {}, {}, {}
-    y_train_data, y_valid_data, y_test_data = {}, {}, {}
-
-    # Load data for each variant
-    for key, variant in data_variants.items():
-        X_train_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"X_train_{variant}.parquet"),
-        )
-        X_valid_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"X_valid_{variant}.parquet"),
-        )
-        X_test_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"X_test_{variant}.parquet"),
-        )
-        y_train_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"y_train_{variant}.parquet"),
-        )
-        y_valid_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"y_valid_{variant}.parquet"),
-        )
-        y_test_data[key] = pd.read_parquet(
-            os.path.join(data_path, f"y_test_{variant}.parquet"),
-        )
-
-    # Organize train, valid, and test datasets dynamically based on outcomes_map
-    datasets = {
-        "X_train": {
-            outcome: X_train_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "X_valid": {
-            outcome: X_valid_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "X_test": {
-            outcome: X_test_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "y_train": {
-            outcome: y_train_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "y_valid": {
-            outcome: y_valid_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "y_test": {
-            outcome: y_test_data.get(variant)
-            for outcome, variant in outcomes_map.items()
-        },
-        "outcomes": {
-            outcome: {
-                "X_train": X_train_data.get(variant),
-                "X_valid": X_valid_data.get(variant),
-                "X_test": X_test_data.get(variant),
-                "y_train": y_train_data.get(variant),
-                "y_valid": y_valid_data.get(variant),
-                "y_test": y_test_data.get(variant),
-            }
-            for outcome, variant in outcomes_map.items()
-        },
-    }
-
-    ## If return_sets is specified, return only those datasets
-    if return_sets:
-        return tuple(datasets[ds] for ds in return_sets)
-
-    ## Otherwise, return all datasets
-    return tuple(datasets.values())
-
-
-################################################################################
-############################# Handle Missing Values ############################
-################################################################################
-
-
-def handle_missing_values(df, columns, fillna_value=None):
-    """
-    Handles missing values in specified columns of a DataFrame.
-
-    Parameters:
-    -----------
-    df : pandas.DataFrame
-        The DataFrame to modify.
-    columns : list
-        List of column names to process.
-    fillna_value : optional
-        The value to fill NaN values with. If None, no filling is performed.
-
-    Returns:
-    --------
-    pandas.DataFrame
-        The modified DataFrame with optional missing value handling.
-    """
-    if fillna_value is not None:
-        df[columns] = df[columns].fillna(fillna_value)
-
-    return df
-
-
-################################################################################
 ####################### Safe Conversion of Numeric Features ####################
 ################################################################################
 
@@ -406,172 +148,10 @@ def safe_to_numeric(series):
 
 
 ################################################################################
-############################## Top N Features ##################################
-################################################################################
-
-
-def top_n(series, n=10):
-    """
-    Returns the top N most frequent unique values from a Pandas Series.
-
-    Parameters:
-    -----------
-    series : pandas.Series
-        The input Series from which to extract the top N most frequent values.
-    n : int, optional (default=10)
-        The number of top values to return.
-
-    Returns:
-    --------
-    set
-        A set containing the N most frequently occurring unique values in the Series.
-    """
-
-    out = set(series.value_counts().head(n).index)
-
-    return out
-
-
-################################################################################
-
-
-# Customize the background color for missing values using applymap
-def highlight_null(val):
-    """
-    Highlights null (NaN) values in a DataFrame with a red background color.
-
-    This function checks if a given value is null (NaN) and returns a CSS style
-    to apply a red background color if the value is null. If the value is not
-    null, it returns an empty string, meaning no styling will be applied.
-
-    Parameters:
-    -----------
-    val : any
-        The value to check. Typically an element of a pandas DataFrame.
-
-    Returns:
-    --------
-    str
-        A string representing the CSS style to apply. If the value is null,
-        'background-color: red' is returned; otherwise, an empty string is
-        returned.
-
-    Examples:
-    ---------
-    >>> df.style.applymap(highlight_null)
-
-    This applies the `highlight_null` function element-wise to the DataFrame
-    `df`, highlighting any null values with a red background.
-    """
-    color = "background-color: red" if pd.isnull(val) else ""
-    return color
-
-
-################################################################################
 ########################  Metrics to Store in MLFlow ###########################
-
-########################### Report Model Metrics ###############################
+#                                                                              #
+############################# Plot Model Metrics ###############################
 ################################################################################
-
-
-def metrics_report(
-    df=None,
-    outcome_cols=None,
-    pred_cols=None,
-    models=None,
-    X_valid=None,
-    y_valid=None,
-    pred_probs_df=None,
-):
-    """
-    Generate a DataFrame of model metrics for given models or predictions.
-
-    Parameters:
-    df (DataFrame, optional): DataFrame containing outcome and prediction cols.
-    outcome_cols (list, optional): List of outcome column names in df.
-    pred_cols (list, optional): List of prediction column names in df.
-    models (dict, optional): Dict where key is model name and value is model.
-    X_valid (DataFrame, optional): DataFrame with validation data.
-    y_valid (Series, optional): Series with outcome data for validation set.
-    pred_probs_df (DataFrame, optional): DataFrame with predicted probabilities.
-
-    Returns:
-    metrics_df (DataFrame): DataFrame containing model metrics.
-    """
-    metrics = {}
-
-    # Calculate metrics for each outcome_col-pred_col pair in df
-    if outcome_cols is not None and pred_cols is not None and df is not None:
-        for outcome_col, pred_col in zip(outcome_cols, pred_cols):
-            y_true = df[outcome_col]
-            y_pred_proba = df[pred_col]
-            y_pred = [1 if prob > 0.5 else 0 for prob in y_pred_proba]
-            tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
-            precision = precision_score(y_true, y_pred)
-            recall = recall_score(y_true, y_pred)
-            roc_auc = roc_auc_score(y_true, y_pred_proba)
-            brier_score = brier_score_loss(y_true, y_pred_proba)
-            avg_precision = average_precision_score(y_true, y_pred_proba)
-            specificity = tn / (tn + fp)
-            metrics[pred_col] = {
-                "Precision/PPV": precision,
-                "Average Precision": avg_precision,
-                "Sensitivity": recall,
-                "Specificity": specificity,
-                "AUC ROC": roc_auc,
-                "Brier Score": brier_score,
-            }
-
-    if models is not None and X_valid is not None and y_valid is not None:
-        for name, model in models.items():
-            y_pred = model.predict(X_valid)
-            # Attempt to use the predict_proba method if available
-            try:
-                y_pred_proba = model.predict_proba(X_valid)[:, 1]
-            except AttributeError:
-                # Fallback for models without predict_proba method
-                y_pred_proba = model.predict(X_valid)
-
-            tn, fp, _, _ = confusion_matrix(y_valid, y_pred).ravel()
-            precision = precision_score(y_valid, y_pred)
-            recall = recall_score(y_valid, y_pred)
-            roc_auc = roc_auc_score(y_valid, y_pred_proba)
-            brier_score = brier_score_loss(y_valid, y_pred_proba)
-            avg_precision = average_precision_score(y_valid, y_pred_proba)
-            specificity = tn / (tn + fp)
-            metrics[name] = {
-                "Precision/PPV": precision,
-                "Average Precision": avg_precision,
-                "Sensitivity": recall,
-                "Specificity": specificity,
-                "AUC ROC": roc_auc,
-                "Brier Score": brier_score,
-            }
-
-    # Calculate metrics for each column in pred_probs_df
-    if pred_probs_df is not None:
-        for col in pred_probs_df.columns:
-            y_pred_proba = pred_probs_df[col]
-            y_pred = [1 if prob > 0.5 else 0 for prob in y_pred_proba]
-            tn, fp, _, _ = confusion_matrix(y_valid, y_pred).ravel()
-            precision = precision_score(y_valid, y_pred)
-            recall = recall_score(y_valid, y_pred)
-            roc_auc = roc_auc_score(y_valid, y_pred_proba)
-            brier_score = brier_score_loss(y_valid, y_pred_proba)
-            avg_precision = average_precision_score(y_valid, y_pred_proba)
-            specificity = tn / (tn + fp)
-            metrics[col] = {
-                "Precision/PPV": precision,
-                "Average Precision": avg_precision,
-                "Sensitivity": recall,
-                "Specificity": specificity,
-                "AUC ROC": roc_auc,
-                "Brier Score": brier_score,
-            }
-
-    metrics_df = pd.DataFrame(metrics).round(3)
-    metrics_df["Mean"] = metrics_df.mean(axis=1).round(3)
-    return metrics_df
 
 
 class PlotMetrics:
@@ -1857,108 +1437,155 @@ def log_mlflow_metrics(
             mlflow.log_figure(image, name)
 
 
-def find_best_model(
-    experiment_name: str,
-    metric_name: str,
-    mode: str = "max",
-    databricks=False,
-    mlruns_location: str = None,
-) -> str:
+################################################################################
+######################### Threshold Sensitivity ################################
+################################################################################
+
+
+def group_rates(y_true, y_prob, thr, mask):
     """
-    Finds the best model from a given MLflow experiment based on a specified
-    metric.
+    Computes FPR, predicted prevalence, and TPR for one group at one threshold.
 
-    :param experiment_name: The name of the MLflow experiment to search in.
-    :param metric_name: The metric used to determine the best model.
-    :param mode: Specify "max" to select model based on maximum metric value
-                 or "min" for minimum. Default is "max".
-    :return: The run ID of the best model.
-    :raises ValueError: If the experiment does not exist.
+    Parameters
+    ----------
+    y_true : numpy.ndarray
+        Binary outcome labels.
+    y_prob : numpy.ndarray
+        Predicted probabilities for the positive class.
+    thr : float
+        Classification threshold; probabilities >= thr are flagged.
+    mask : numpy.ndarray of bool
+        Selects the rows belonging to the group.
+
+    Returns
+    -------
+    tuple of float
+        (FPR, predicted prevalence, TPR) for the group.
     """
-    # Get experiment by name
-    if mlruns_location is None:
-        abs_mlflow_data = os.path.abspath(mlflow_models_data)
-    else:
-        abs_mlflow_data = os.path.abspath(mlruns_location)
-
-    if databricks:
-        mlflow.set_tracking_uri("databricks")
-        mlflow.set_registry_uri("databricks-uc")
-    else:
-        mlflow.set_tracking_uri(f"file://{abs_mlflow_data}")
-
-    if databricks:
-        experiment = mlflow.get_experiment_by_name(
-            databricks_username + experiment_name
-        )
-    else:
-        experiment = mlflow.get_experiment_by_name(experiment_name)
-    if not experiment:
-        raise ValueError(f"Experiment '{experiment_name}' does not exist.")
-
-    experiment_id = experiment.experiment_id
-
-    # Get all runs for the experiment
-    order_clause = (
-        f"metrics.`{metric_name}` DESC"
-        if mode == "max"
-        else f"metrics.`{metric_name}` ASC"
-    )
-
-    runs = mlflow.search_runs(
-        experiment_ids=[experiment_id],
-        order_by=[order_clause],
-    )
-    if runs.empty:
-        raise ValueError(f"No runs found for experiment '{experiment_name}'")
-    # Return the run ID with the best performance metric
-    best_run = runs.iloc[0]  # Get the best run
-    best_run_id = runs.iloc[0]["run_id"]
-    best_metric_value = runs.iloc[0][f"metrics.{metric_name}"]
-    print(f"Best Run ID: {best_run_id}, Best {metric_name}: {best_metric_value}")
-
-    # Extract model_type from run_name or parameters
-    run_name = best_run["tags.mlflow.runName"]
-
-    # Extract estimator name
-    estimator_name = run_name.split("_")[0]
-    return run_name, estimator_name
+    yt = y_true[mask]
+    yp = (y_prob[mask] >= thr).astype(int)  # same rule as the audit notebooks
+    fpr = yp[yt == 0].mean()  # FP / negatives
+    prev = yp.mean()  # share flagged as high risk
+    tpr = yp[yt == 1].mean()  # TP / positives
+    return fpr, prev, tpr
 
 
-def return_best_model(outcome, metric, mlruns_location=None, databricks=False):
+def threshold_disparity_sweep(y_true, probs, group_mask, grid):
+    """
+    Computes group differences in FPR, predicted prevalence, and TPR across a
+    grid of thresholds for one or more models.
 
-    outcome = "ISDEATHDATElead1yr"
-    experiment_name = outcome + "_model"
-    if databricks:
-        run_name, estimator_name = find_best_model(
-            experiment_name,
-            metric,
-            databricks=databricks,
-        )
-    else:
-        run_name, estimator_name = find_best_model(
-            experiment_name,
-            metric,
-            mlruns_location=mlruns_location,
-            databricks=databricks,
-        )
+    Differences are the group selected by `group_mask` minus its complement
+    (e.g., women minus men).
 
-    model_name = f"{estimator_name}_{outcome}"
+    Parameters
+    ----------
+    y_true : numpy.ndarray
+        Binary outcome labels.
+    probs : dict of str -> numpy.ndarray
+        Predicted probabilities keyed by model name.
+    group_mask : numpy.ndarray of bool
+        True for the comparison group, False for the reference group.
+    grid : array-like
+        Thresholds at which to evaluate.
 
-    if databricks:
-        best_model = mlflow_load_model(
-            experiment_name=experiment_name,
-            run_name=run_name,
-            model_name=model_name,
-            databricks=databricks,
-        )
-    else:
-        best_model = mlflow_load_model(
-            experiment_name,
-            run_name,
-            model_name,
-            mlruns_location=mlruns_location,
-            databricks=databricks,
-        )
+    Returns
+    -------
+    pandas.DataFrame
+        One row per model and threshold, with columns "model", "threshold",
+        "FPR", "Predicted prevalence", and "TPR".
+    """
+    rows = []
+    for name, p in probs.items():
+        for thr in grid:
+            g = group_rates(y_true, p, thr, group_mask)
+            r = group_rates(y_true, p, thr, ~group_mask)
+            rows.append(
+                {
+                    "model": name,
+                    "threshold": thr,
+                    "FPR": g[0] - r[0],
+                    "Predicted prevalence": g[1] - r[1],
+                    "TPR": g[2] - r[2],
+                }
+            )
+    return pd.DataFrame(rows)
 
-    return best_model
+
+def plot_threshold_disparities(
+    sweep,
+    selected=None,
+    colors=None,
+    metrics=("FPR", "Predicted prevalence", "TPR"),
+    ylabel="Difference (women minus men)",
+    figsize=(15, 4),
+    filename=None,
+    image_dir="../images",
+):
+    """
+    Plots group differences against threshold, one panel per metric and one
+    line per model, and optionally saves the figure in four formats.
+
+    Parameters
+    ----------
+    sweep : pandas.DataFrame
+        Output of `threshold_disparity_sweep`.
+    selected : dict of str -> float, optional
+        Selected threshold per model, drawn as a dotted vertical line.
+    colors : dict of str -> str, optional
+        Line color per model. Defaults to matplotlib's color cycle.
+    metrics : sequence of str
+        Columns of `sweep` to plot, one panel each.
+    ylabel : str
+        Label for the y-axis of the first panel.
+    figsize : tuple
+        Figure size.
+    filename : str, optional
+        Base filename without extension. If given, the figure is saved as
+        PNG, SVG, TIFF, and PDF under `image_dir/{ext}_images/`.
+    image_dir : str
+        Root directory for saved images.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The figure.
+    """
+    models = list(dict.fromkeys(sweep["model"]))  # preserve input order
+    colors = colors or {m: f"C{i}" for i, m in enumerate(models)}
+    selected = selected or {}
+
+    fig, axes = plt.subplots(1, len(metrics), figsize=figsize, sharex=True)
+    axes = np.atleast_1d(axes)
+
+    for ax, letter, metric in zip(axes, "abcdefgh", metrics):
+        for name in models:
+            d = sweep[sweep["model"] == name]
+            ax.plot(d["threshold"], d[metric], color=colors[name], label=name)
+            if name in selected:
+                ax.axvline(
+                    selected[name], color=colors[name], linestyle=":", linewidth=1.2
+                )
+        ax.axhline(0, color="#888888", linestyle="--", linewidth=1)  # parity
+        ax.set_title(f"({letter}) {metric} difference", loc="left", fontweight="bold")
+        ax.set_xlabel("Threshold")
+        ax.grid(alpha=0.3)
+
+    axes[0].set_ylabel(ylabel)
+    axes[0].legend(loc="lower right", frameon=False)
+    fig.tight_layout()
+
+    if filename:
+        # Save in all four formats, creating each directory as needed
+        out = {
+            "png": dict(dpi=300),
+            "svg": dict(),
+            "tiff": dict(dpi=600, pil_kwargs={"compression": "tiff_lzw"}),
+            "pdf": dict(),
+        }
+        for ext, kw in out.items():
+            path = Path(image_dir) / f"{ext}_images" / f"{filename}.{ext}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(path, bbox_inches="tight", **kw)
+
+    return fig
