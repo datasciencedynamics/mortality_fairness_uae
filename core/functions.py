@@ -1631,3 +1631,319 @@ def plot_threshold_disparities(
             fig.savefig(path, bbox_inches="tight", **kw)
 
     return fig
+
+
+def load_script_output(path, make_target, depends_on=(), auto_run=False, cwd=".."):
+    """
+    Loads a CSV produced by a modeling script, failing clearly if it is missing
+    or older than the inputs it was built from.
+
+    Parameters
+    ----------
+    path : str or Path
+        CSV written by the script.
+    make_target : str
+        Makefile target that produces the file (e.g. "threshold_audit").
+    depends_on : sequence of str or Path
+        Input files; if any is newer than `path`, the output is treated as stale.
+    auto_run : bool
+        If True, run `make <make_target>` from `cwd` when the output is missing
+        or stale, instead of raising.
+    cwd : str or Path
+        Project root, relative to the notebook, where `make` is run.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The loaded results.
+    """
+    import subprocess
+
+    path = Path(path)
+    stale = [
+        str(d)
+        for d in map(Path, depends_on)
+        if path.exists() and d.exists() and d.stat().st_mtime > path.stat().st_mtime
+    ]
+
+    if not path.exists() or stale:
+        reason = "missing" if not path.exists() else f"older than {', '.join(stale)}"
+        if not auto_run:
+            raise FileNotFoundError(
+                f"{path} is {reason}. Run `make {make_target}` from the project "
+                f"root, or pass auto_run=True."
+            )
+        print(f"{path} is {reason}; running `make {make_target}`...")
+        subprocess.run(["make", make_target], cwd=cwd, check=True)
+
+    return pd.read_csv(path)
+
+
+################################################################################
+############################# FPR Ratio Decomposition ##########################
+################################################################################
+
+
+def decompose_fpr_ratio(y_true, y_pred, group, num_group, den_group, tol=1e-9):
+    """
+    Decompose the FPR ratio between two groups with the Chouldechova identity.
+
+    Within each group a:
+        FPR_a = [p_a / (1 - p_a)] * [(1 - PPV_a) / PPV_a] * TPR_a
+
+    so the ratio FPR_num / FPR_den is the product of three factors:
+    prevalence odds, (1 - PPV)/PPV, and TPR. Shares are reported on the
+    log scale, where the factors become additive.
+
+    Parameters
+    ----------
+    y_true, y_pred : array-like of 0/1
+    group : array-like of group labels, same length as y_true
+    num_group, den_group : labels for the numerator and denominator groups
+    tol : tolerance for the identity check
+
+    Returns
+    -------
+    dict with keys:
+        "by_group": DataFrame of counts and rates per group
+        "factors": dict of {"Prevalence odds", "PPV", "TPR"} ratios
+        "ratio": observed FPR ratio
+        "logs": dict of log factors
+        "shares": dict of log-scale shares (sum to 1)
+    """
+    y_true = np.asarray(y_true).astype(int)
+    y_pred = np.asarray(y_pred).astype(int)
+    group = np.asarray(group)
+
+    rows = {}
+    for g in (num_group, den_group):
+        m = group == g
+        tp = int(((y_true == 1) & (y_pred == 1) & m).sum())
+        fp = int(((y_true == 0) & (y_pred == 1) & m).sum())
+        fn = int(((y_true == 1) & (y_pred == 0) & m).sum())
+        tn = int(((y_true == 0) & (y_pred == 0) & m).sum())
+        n = tp + fp + fn + tn
+        p = (tp + fn) / n
+        ppv = tp / (tp + fp)
+        tpr = tp / (tp + fn)
+        fpr = fp / (fp + tn)
+
+        # Identity check: the right-hand side must reproduce the observed FPR
+        rhs = (p / (1 - p)) * ((1 - ppv) / ppv) * tpr
+        if abs(rhs - fpr) > tol:
+            raise ValueError(
+                f"Identity failed for {g}: observed FPR {fpr:.6f}, "
+                f"identity {rhs:.6f}"
+            )
+
+        rows[g] = {
+            "n": n,
+            "TP": tp,
+            "FP": fp,
+            "FN": fn,
+            "TN": tn,
+            "Prevalence": p,
+            "PPV": ppv,
+            "TPR": tpr,
+            "FNR": 1 - tpr,
+            "FPR": fpr,
+        }
+
+    by_group = pd.DataFrame(rows).T
+    a, b = rows[num_group], rows[den_group]
+
+    def odds(x):
+        return x / (1 - x)
+
+    factors = {
+        "Prevalence odds": odds(a["Prevalence"]) / odds(b["Prevalence"]),
+        "PPV": ((1 - a["PPV"]) / a["PPV"]) / ((1 - b["PPV"]) / b["PPV"]),
+        "TPR": a["TPR"] / b["TPR"],
+    }
+    ratio = a["FPR"] / b["FPR"]
+
+    product = np.prod(list(factors.values()))
+    if abs(product - ratio) > tol:
+        raise ValueError(f"Factors multiply to {product:.6f}, ratio is {ratio:.6f}")
+
+    logs = {k: np.log(v) for k, v in factors.items()}
+    total = sum(logs.values())
+    shares = {k: v / total for k, v in logs.items()}
+
+    return {
+        "by_group": by_group,
+        "factors": factors,
+        "ratio": ratio,
+        "logs": logs,
+        "shares": shares,
+    }
+
+
+def _wilson_ci(k, n, z=1.96):
+    """95% Wilson score interval for k events out of n."""
+    if n == 0:
+        return np.nan, np.nan
+    p = k / n
+    denom = 1 + z**2 / n
+    centre = (p + z**2 / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / denom
+    # Clamp so the interval always contains p and stays in [0, 1];
+    # guards against floating-point error at k = 0 or k = n
+    lo = max(0.0, min(centre - half, p))
+    hi = min(1.0, max(centre + half, p))
+    return lo, hi
+
+
+def plot_calibration_by_group(
+    y_true,
+    probs,
+    group_mask,
+    group_labels=("Women", "Men"),
+    group_colors=("#1f77b4", "#ff7f0e"),
+    n_bins=5,
+    figsize=(12, 5),
+    lim=None,
+    offset=0.002,
+    connect=True,
+    title_fontsize=None,
+    label_fontsize=None,
+    tick_fontsize=None,
+    legend_fontsize=None,
+    legend_loc="upper left",
+    filename=None,
+    image_dir="../images",
+):
+    """
+    Plots calibration by group using quantile bins, one panel per model, with
+    95% Wilson intervals on the observed event rate in each bin.
+
+    Parameters
+    ----------
+    y_true : numpy.ndarray
+        Binary outcome labels.
+    probs : dict of str -> numpy.ndarray
+        Predicted probabilities keyed by model name; one panel per model.
+    group_mask : numpy.ndarray of bool
+        True for the first group in `group_labels`, False for the second.
+    group_labels : tuple of str
+        Display names for the masked and unmasked groups.
+    group_colors : tuple of str
+        Colors for the two groups.
+    n_bins : int
+        Number of quantile bins per group. Bins hold roughly equal numbers of
+        patients, so sparse high-risk regions are not left empty.
+    figsize : tuple
+        Figure size.
+    lim : float, optional
+        Upper limit for the y-axis. Defaults to just above the largest
+        predicted or observed value.
+    offset : float
+        Horizontal display offset applied to the second group's points so
+        overlapping intervals stay legible. Set to 0 to disable.
+    connect : bool
+        If True, join each group's bin points with lines; if False, plot
+        markers only.
+    title_fontsize, label_fontsize, tick_fontsize, legend_fontsize : float, optional
+        Font sizes. Default to matplotlib's settings.
+    legend_loc : str or sequence of str/None
+        Legend position, passed to matplotlib. A single value applies to every
+        panel; a sequence gives one position per panel, with None hiding that
+        panel's legend.
+    filename : str, optional
+        Base filename without extension. If given, the figure is saved as
+        PNG, SVG, TIFF, and PDF under `image_dir/{ext}_images/`.
+    image_dir : str
+        Root directory for saved images.
+
+    Returns
+    -------
+    tuple of (matplotlib.figure.Figure, pandas.DataFrame)
+        The figure, and one row per model, group, and bin with the mean
+        predicted risk, observed rate, Wilson interval, n, and events.
+    """
+    y_true = np.asarray(y_true).astype(int)
+    masks = {group_labels[0]: group_mask, group_labels[1]: ~group_mask}
+    colors = dict(zip(group_labels, group_colors))
+
+    rows = []
+    for model, p in probs.items():
+        for g, m in masks.items():
+            yt, pg = y_true[m], p[m]
+            # Quantile bin edges within this group; duplicates collapse
+            edges = np.unique(np.quantile(pg, np.linspace(0, 1, n_bins + 1)))
+            idx = np.digitize(pg, edges[1:-1], right=True)
+            for b in np.unique(idx):
+                sel = idx == b
+                n, k = int(sel.sum()), int(yt[sel].sum())
+                lo, hi = _wilson_ci(k, n)
+                rows.append(
+                    {
+                        "model": model,
+                        "group": g,
+                        "bin": int(b) + 1,
+                        "mean_pred": pg[sel].mean(),
+                        "observed": k / n,
+                        "lo": lo,
+                        "hi": hi,
+                        "n": n,
+                        "events": k,
+                    }
+                )
+    bins = pd.DataFrame(rows)
+
+    upper = lim or min(1.0, 1.05 * max(bins["mean_pred"].max(), bins["hi"].max()))
+
+    fig, axes = plt.subplots(1, len(probs), figsize=figsize, sharey=True)
+    axes = np.atleast_1d(axes)
+
+    # One legend position per panel; None hides that panel's legend
+    locs = (
+        list(legend_loc)
+        if isinstance(legend_loc, (list, tuple))
+        else [legend_loc] * len(probs)
+    )
+
+    for ax, letter, model, loc in zip(axes, "abcdefgh", probs, locs):
+        ax.plot([0, upper], [0, upper], color="#888888", linestyle="--", linewidth=1)
+        for g in group_labels:
+            d = bins[(bins["model"] == model) & (bins["group"] == g)]
+            ax.errorbar(
+                d["mean_pred"] + (offset if g == group_labels[1] else 0),
+                d["observed"],
+                yerr=[d["observed"] - d["lo"], d["hi"] - d["observed"]],
+                fmt="o-" if connect else "o",
+                color=colors[g],
+                capsize=3,
+                label=f"{g} ({int(d['events'].sum())} events)",
+            )
+        ax.set_xlim(0, bins["mean_pred"].max() * 1.15)
+        ax.set_ylim(0, upper)
+        ax.set_title(
+            f"({letter}) {model}",
+            loc="left",
+            fontweight="bold",
+            fontsize=title_fontsize,
+        )
+        ax.set_xlabel("Mean predicted risk", fontsize=label_fontsize)
+        ax.tick_params(axis="both", labelsize=tick_fontsize)
+        ax.grid(alpha=0.3)
+        if loc is not None:
+            ax.legend(loc=loc, frameon=False, fontsize=legend_fontsize)
+
+    axes[0].set_ylabel("Observed mortality", fontsize=label_fontsize)
+    fig.tight_layout()
+
+    if filename:
+        # Save in all four formats, creating each directory as needed
+        out = {
+            "png": dict(dpi=300),
+            "svg": dict(),
+            "tiff": dict(dpi=600, pil_kwargs={"compression": "tiff_lzw"}),
+            "pdf": dict(),
+        }
+        for ext, kw in out.items():
+            path = Path(image_dir) / f"{ext}_images" / f"{filename}.{ext}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(path, bbox_inches="tight", **kw)
+
+    return fig, bins

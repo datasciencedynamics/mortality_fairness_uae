@@ -444,7 +444,24 @@ threshold_audit:
 			--out models/eval/$$outcome/threshold_audit.csv \
 			2>&1 | tee models/eval/$$outcome/threshold_audit.txt; \
 	done
-	
+
+PERF_BOOTS ?= 5000
+
+## Bootstrap CIs for test-set performance of every champion (Table 2)
+.PHONY: performance_bootstrap
+performance_bootstrap:
+	@for outcome in $(OUTCOMES); do \
+		mkdir -p models/eval/$$outcome; \
+		$(PYTHON_INTERPRETER) $(PROJECT_DIRECTORY)/modeling/performance_bootstrap.py \
+			--features-path ./data/processed/X.parquet \
+			--labels-path ./data/processed/y.parquet \
+			--outcome $$outcome \
+			--metric-name "$(DID_METRIC)" \
+			--num-resamples $(PERF_BOOTS) \
+			--out models/eval/$$outcome/performance_bootstrap.csv \
+			2>&1 | tee models/eval/$$outcome/performance_bootstrap.txt; \
+	done
+
 ################################################################################
 ################################# Production ###################################
 ############################### Model Predict ##################################
