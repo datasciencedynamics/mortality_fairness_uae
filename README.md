@@ -21,8 +21,9 @@ n = 1,186).
 
 The project trains four classifiers (logistic regression, random forest,
 XGBoost, CatBoost), evaluates them under a common protocol, and runs a fairness
-audit comparing model behavior across sex — including an ablation that removes
-sex from the feature set entirely.
+audit comparing model behavior across sex. The audit includes a decomposition of
+the false positive rate disparity (Chouldechova identity) and an ablation that
+removes sex from the feature set entirely.
 
 ---
 
@@ -30,20 +31,20 @@ sex from the feature set entirely.
 
 After cloning, run once:
 
-    pip install -r requirements-dev.txt
+    pip install -r requirements.txt
     git config core.hooksPath .githooks
 
-This strips notebook outputs automatically on commit. CI rejects
-notebooks with outputs, so skipping this means your PR will fail.
+The hook strips notebook outputs automatically on commit (via `nbstripout`).
+CI rejects notebooks with outputs, so skipping this means your PR will fail.
 
 ## Data
 
 | Item | Value |
 |---|---|
-| Source | Al-Shamsi et al., public deposit (Mendeley) |
-| License | CC BY 4.0 |
-| Records | 1,186 patients |
-| Raw file | `data/raw/` (Excel) |
+| Source | Al-Shamsi et al., public deposit (Mendeley Data, doi:10.17632/ppfwfpprbc.1) |
+| License | CC BY-NC 4.0 |
+| Records | 1,186 patients, 112 deaths |
+| Raw file | `data/raw/kidney_uae.xlsx` |
 | Outcome | All-cause mortality (`outcome`) |
 
 Data is not redistributed in this repository. Download it from the original
@@ -53,7 +54,7 @@ deposit and place it in `data/raw/` before running the pipeline.
 
 ## Requirements
 
-- Python 3.11
+- Python 3.12
 - See `requirements.txt`
 
 ```bash
@@ -65,7 +66,7 @@ make requirements
 Or with conda:
 
 ```bash
-conda create -n conda_kidney python=3.11
+conda create -n conda_kidney python=3.12
 conda activate conda_kidney
 make requirements
 ```
@@ -76,7 +77,7 @@ make requirements
 
 ```bash
 make create_folders          # scaffold data/, models/, notebooks/
-make preproc_train_eval      # full pipeline: preprocess -> train -> evaluate
+make preproc_train_eval      # full pipeline: preprocess -> train -> evaluate -> ablation
 make mlflow_ui               # inspect runs at http://localhost:5501
 ```
 
@@ -87,32 +88,42 @@ make mlflow_ui               # inspect runs at http://localhost:5501
 ```
 kidney_uae/
 ├── core/                        # shared utilities
-├── data/
-│   ├── raw/                     # source Excel (not tracked)
+│   ├── config.py                # model and pipeline configuration
+│   ├── constants.py
+│   ├── functions.py             # plotting, threshold sweep, FPR decomposition,
+│   │                            #   calibration by group
+│   └── model_registry.py        # loads champion models by selection metric
+├── data/                        # not tracked
+│   ├── raw/                     # source Excel
 │   ├── interim/
 │   ├── processed/               # parquet artifacts + logs
 │   │   └── inference/
 │   └── external/
 ├── modeling/
 │   ├── train.py                 # model training + hyperparameter search
-│   └── evaluation.py            # held-out evaluation, calibration, metrics
+│   ├── evaluation.py            # held-out evaluation, calibration, metrics
+│   ├── performance_bootstrap.py # bootstrap CIs for test-set performance
+│   ├── threshold_audit.py       # fairness audit at common thresholds
+│   └── did_stability.py         # repeated-split stability of the ablation effect
 ├── preprocessing/
 │   ├── data_gen.py              # raw Excel -> df.parquet
 │   ├── preprocessing.py         # cleaning, zero-handling
 │   └── feat_gen.py              # feature construction -> X.parquet, y.parquet
 ├── notebooks/
 │   ├── Kidney_UAE_EDA.ipynb                        # exploratory data analysis
-│   ├── Additional_EDA.ipynb                        # supplementary EDA
+│   ├── Additional_EDA.ipynb                        # correlation matrix, supplementary EDA
 │   ├── table_1.ipynb                               # cohort characteristics table
-│   ├── performance_assessment.ipynb                # model performance + calibration
+│   ├── performance_assessment.ipynb                # model performance, calibration by sex
 │   ├── shap_analysis.ipynb                         # SHAP feature attributions
 │   ├── cph_sensitivity_analysis.ipynb              # Cox PH sensitivity analysis
 │   ├── bias_fairness.ipynb                         # fairness audit, primary model
 │   ├── bias_fairness_sex_ablated.ipynb             # fairness audit, sex removed
-│   └── bias_fairness_ablation_comparison.ipynb     # primary vs ablated comparison
+│   ├── bias_fairness_ablation_comparison.ipynb     # primary vs ablated, FPR decomposition
+│   └── threshold_sensitivity.ipynb                 # disparities across thresholds
 ├── models/
 │   ├── results/<outcome>/       # training logs per model + pipeline
-│   └── eval/<outcome>/          # evaluation logs
+│   └── eval/<outcome>/          # evaluation logs and analysis CSVs
+├── .githooks/                   # pre-commit hook (nbstripout)
 └── Makefile
 ```
 
@@ -131,13 +142,13 @@ Set at the top of the file:
 | Variable | Purpose |
 |---|---|
 | `PROJECT_NAME` | Project identifier |
-| `PYTHON_VERSION` | Interpreter version (3.11) |
+| `PYTHON_VERSION` | Interpreter version (3.12) |
 | `VENV_DIR` | Virtualenv directory (`kidney_venv`) |
 | `CONDA_ENV_NAME` | Conda environment name |
 | `RAW_DATA` | Path to source Excel |
 | `PROCESSED_DATA` | Path to `df.parquet` |
 | `OUTCOMES` | Outcome variables to loop over |
-| `PIPELINES` | Sampling variants (`orig`, `smote`, `orig_no_sex`) |
+| `PIPELINES` | Pipeline variants (default `orig`; `orig_no_sex` is used by `cat_no_sex`) |
 | `SCORING` | Tuning metric (`average_precision`) |
 | `PRETRAINED` | `0` = train from scratch, `1` = calibrate an existing model |
 
@@ -170,8 +181,8 @@ make data_gen RAW_DATA=/path/to/other.xlsx
 | `data_gen` | Raw Excel | `data/processed/df.parquet` |
 | `data_prep_preprocessing_training` | `df.parquet` | `df_sans_zero.parquet` |
 | `feat_gen_training` | `df_sans_zero.parquet` | `X.parquet`, `y.parquet` |
-| `preproc_pipeline` | — | All three, in order |
-| `clean_data` | — | Removes the processed parquet + csv |
+| `preproc_pipeline` | | All three, in order |
+| `clean_data` | | Removes the processed parquet + csv |
 
 `data_gen` is the one true file-based rule in the Makefile:
 
@@ -227,9 +238,36 @@ sex removed from the feature set, then evaluated under the same protocol. The
 recursive `$(MAKE)` call overrides `PIPELINES` for the sub-invocation only, so
 the parent configuration is untouched.
 
-Paired with `notebooks/bias_fairness_sex_ablated.ipynb`, this supports the
-counterintuitive result that dropping the sensitive attribute can *widen*
-disparity rather than close it.
+Paired with `notebooks/bias_fairness_sex_ablated.ipynb` and
+`notebooks/bias_fairness_ablation_comparison.ipynb`, this supports the finding
+that dropping the sensitive attribute did not reduce the false positive rate
+disparity and widened the sex gap in discrimination.
+
+### Supplementary analyses
+
+These targets run the slower bootstrap and refitting analyses as scripts (for
+example in `tmux`), write CSVs and logs to `models/eval/<outcome>/`, and the
+notebooks read those CSVs back in. Run them before the notebooks that use them.
+
+| Target | Script | Output | Used in |
+|---|---|---|---|
+| `performance_bootstrap` | `performance_bootstrap.py` | `performance_bootstrap.csv` | `performance_assessment.ipynb` (Table 2 CIs) |
+| `threshold_audit` | `threshold_audit.py` | `threshold_audit.csv` | `threshold_sensitivity.ipynb` (Table S2) |
+| `did_stability` | `did_stability.py` | `did_stability.csv` | Repeated-split stability of the AUROC change |
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PERF_BOOTS` | `5000` | Resamples for the performance bootstrap |
+| `THR_LIST` | `0.06 0.08 0.09 0.10 0.15` | Common thresholds for the fairness audit |
+| `THR_BOOTS` | `5001` | Resamples per threshold |
+| `DID_SPLITS` | `20` | Repeated stratified splits (the manuscript uses 100) |
+| `DID_METRIC` | `valid Average Precision` | Champion selection metric |
+
+```bash
+make performance_bootstrap
+make threshold_audit
+make did_stability DID_SPLITS=100
+```
 
 ### Explainability
 
@@ -255,7 +293,7 @@ disparity rather than close it.
 |---|---|
 | `preproc_pipeline` | data_gen → preprocessing → feat_gen |
 | `train_eval_pipeline` | train_all → eval_all → cat_no_sex |
-| `preproc_train_eval` | preproc → train_all → eval_all |
+| `preproc_train_eval` | preproc → train_all → eval_all → cat_no_sex |
 | `preproc_pipeline_inf` | inference preprocessing → feat_gen → predict |
 
 ### Help
@@ -272,14 +310,21 @@ preceded by a `##` comment line.
 make create_folders
 make preproc_pipeline
 make train_eval_pipeline
+make performance_bootstrap
+make threshold_audit
+make did_stability DID_SPLITS=100
 ```
 
-Then run the notebooks in order:
+Then run the notebooks:
 
-1. `Kidney_UAE_Preprocessing.ipynb` — cohort construction, EDA
-2. `performance_assessment.ipynb` — discrimination, calibration, decision curves
-3. `bias_fairness.ipynb` — sex-stratified audit, Chouldechova decomposition
-4. `bias_fairness_sex_ablated.ipynb` — ablation comparison
+1. `Kidney_UAE_EDA.ipynb`, `Additional_EDA.ipynb`, `table_1.ipynb`: cohort description, correlation matrix, Table 1
+2. `performance_assessment.ipynb`: discrimination, calibration, bootstrap CIs, calibration by sex
+3. `shap_analysis.ipynb`: SHAP attributions
+4. `bias_fairness.ipynb`: sex-stratified audit of the primary model
+5. `bias_fairness_sex_ablated.ipynb`: audit of the model with sex removed
+6. `bias_fairness_ablation_comparison.ipynb`: primary vs ablated comparison, FPR decomposition, paired test of the AUROC change
+7. `threshold_sensitivity.ipynb`: disparities across thresholds
+8. `cph_sensitivity_analysis.ipynb`: Cox proportional hazards sensitivity analysis
 
 ---
 
@@ -287,11 +332,11 @@ Then run the notebooks in order:
 
 If you use this code, please cite the source dataset:
 
-> Al-Shamsi S, et al. [dataset]. Mendeley Data. CC BY 4.0.
+> Al-Shamsi S, Govender RD, King J. [dataset]. Mendeley Data. doi:10.17632/ppfwfpprbc.1. CC BY-NC 4.0.
 
 ---
 
 ## License
 
-Code released under MIT. Source data is CC BY 4.0 and belongs to its original
+Code released under MIT. Source data is CC BY-NC 4.0 and belongs to its original
 authors.
